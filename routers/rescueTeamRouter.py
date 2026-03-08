@@ -1,10 +1,11 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 from config.firebase_config import db
 from google.cloud.firestore_v1 import FieldFilter
 from datetime import datetime, timezone
 import math
+from utils.auth import get_current_user, require_admin
 
 router = APIRouter(
     prefix="/teams",
@@ -47,9 +48,13 @@ class UpdateLocationRequest(BaseModel):
 # Endpoints     
 
 @router.post("/register")
-async def register_team(payload: RegisterTeamRequest):
+async def register_team(payload: RegisterTeamRequest, user: dict = Depends(get_current_user)):
     """Register a new rescue team"""
     try:
+        # Enforce that the authenticated user is registering for themselves
+        if user.get("uid") != payload.owner_id:
+            raise HTTPException(status_code=403, detail="Can only register a team for your own account")
+
         team_data = {
             "name": payload.name,
             "type": payload.type,
@@ -81,8 +86,8 @@ async def register_team(payload: RegisterTeamRequest):
 
 
 @router.get("/")
-async def get_all_teams():
-    """Get all rescue teams"""
+async def get_all_teams(admin_user: dict = Depends(require_admin)):
+    """Get all rescue teams (Admin only)"""
     try:
         docs = db.collection("teams").stream()
 
@@ -103,7 +108,7 @@ async def get_all_teams():
 
 
 @router.get("/{team_id}")
-async def get_team_by_id(team_id: str):
+async def get_team_by_id(team_id: str, user: dict = Depends(get_current_user)):
     """Get a specific team by ID"""
     try:
         doc = db.collection("teams").document(team_id).get()
@@ -124,9 +129,12 @@ async def get_team_by_id(team_id: str):
 
 
 @router.get("/owner/{owner_id}")
-async def get_team_by_owner(owner_id: str):
+async def get_team_by_owner(owner_id: str, user: dict = Depends(get_current_user)):
     """Get the team belonging to a specific owner (team leader)"""
     try:
+        if user.get("uid") != owner_id and user.get("role") != "admin":
+             raise HTTPException(status_code=403, detail="Cannot access another owner's team")
+
         query = db.collection("teams").where(
             filter=FieldFilter("ownerId", "==", owner_id)
         )
@@ -151,8 +159,8 @@ async def get_team_by_owner(owner_id: str):
 
 
 @router.get("/status/{status}")
-async def get_teams_by_status(status: str):
-    """Get teams filtered by status"""
+async def get_teams_by_status(status: str, admin_user: dict = Depends(require_admin)):
+    """Get teams filtered by status (Admin only)"""
     try:
         query = db.collection("teams").where(
             filter=FieldFilter("status", "==", status)
@@ -176,7 +184,7 @@ async def get_teams_by_status(status: str):
 
 
 @router.patch("/{team_id}/status")
-async def update_team_status(team_id: str, payload: UpdateTeamStatusRequest):
+async def update_team_status(team_id: str, payload: UpdateTeamStatusRequest, user: dict = Depends(get_current_user)):
     """Update a team's status (active / responding / on_scene / inactive)"""
     try:
         doc_ref = db.collection("teams").document(team_id)
@@ -184,6 +192,9 @@ async def update_team_status(team_id: str, payload: UpdateTeamStatusRequest):
 
         if not doc.exists:
             raise HTTPException(status_code=404, detail="Team not found")
+
+        if doc.to_dict().get("ownerId") != user.get("uid"):
+            raise HTTPException(status_code=403, detail="Not authorized to modify this team")
 
         update_data = {"status": payload.status}
 
@@ -205,7 +216,7 @@ async def update_team_status(team_id: str, payload: UpdateTeamStatusRequest):
 
 
 @router.patch("/{team_id}/respond")
-async def respond_to_incident(team_id: str, payload: RespondToIncidentRequest):
+async def respond_to_incident(team_id: str, payload: RespondToIncidentRequest, user: dict = Depends(get_current_user)):
     """Mark a team as responding to a specific incident"""
     try:
         doc_ref = db.collection("teams").document(team_id)
@@ -213,6 +224,9 @@ async def respond_to_incident(team_id: str, payload: RespondToIncidentRequest):
 
         if not doc.exists:
             raise HTTPException(status_code=404, detail="Team not found")
+
+        if doc.to_dict().get("ownerId") != user.get("uid"):
+            raise HTTPException(status_code=403, detail="Not authorized to modify this team")
 
         doc_ref.update({
             "status": "responding",
@@ -231,7 +245,7 @@ async def respond_to_incident(team_id: str, payload: RespondToIncidentRequest):
 
 
 @router.post("/{team_id}/members")
-async def add_team_member(team_id: str, payload: AddMemberRequest):
+async def add_team_member(team_id: str, payload: AddMemberRequest, user: dict = Depends(get_current_user)):
     """Add a member to a team"""
     try:
         from google.cloud.firestore_v1 import ArrayUnion
@@ -241,6 +255,9 @@ async def add_team_member(team_id: str, payload: AddMemberRequest):
 
         if not doc.exists:
             raise HTTPException(status_code=404, detail="Team not found")
+
+        if doc.to_dict().get("ownerId") != user.get("uid"):
+            raise HTTPException(status_code=403, detail="Not authorized to modify this team")
 
         new_member = {"name": payload.name, "phone": payload.phone, "role": "member"}
         doc_ref.update({"members": ArrayUnion([new_member])})
@@ -256,7 +273,7 @@ async def add_team_member(team_id: str, payload: AddMemberRequest):
 
 
 @router.delete("/{team_id}/members/{member_name}")
-async def remove_team_member(team_id: str, member_name: str):
+async def remove_team_member(team_id: str, member_name: str, user: dict = Depends(get_current_user)):
     """Remove a member from a team by name"""
     try:
         doc_ref = db.collection("teams").document(team_id)
@@ -266,6 +283,8 @@ async def remove_team_member(team_id: str, member_name: str):
             raise HTTPException(status_code=404, detail="Team not found")
 
         data = doc.to_dict()
+        if data.get("ownerId") != user.get("uid"):
+            raise HTTPException(status_code=403, detail="Not authorized to modify this team")
         updated_members = [m for m in data.get("members", []) if m.get("name") != member_name]
 
         if len(updated_members) == len(data.get("members", [])):
@@ -283,7 +302,7 @@ async def remove_team_member(team_id: str, member_name: str):
 
 
 @router.patch("/{team_id}/location")
-async def update_team_location(team_id: str, payload: UpdateLocationRequest):
+async def update_team_location(team_id: str, payload: UpdateLocationRequest, user: dict = Depends(get_current_user)):
     """Update a team's current location"""
     try:
         doc_ref = db.collection("teams").document(team_id)
@@ -291,6 +310,9 @@ async def update_team_location(team_id: str, payload: UpdateLocationRequest):
 
         if not doc.exists:
             raise HTTPException(status_code=404, detail="Team not found")
+
+        if doc.to_dict().get("ownerId") != user.get("uid"):
+            raise HTTPException(status_code=403, detail="Not authorized to modify this team")
 
         doc_ref.update({
             "latitude": payload.latitude,
@@ -310,7 +332,7 @@ async def update_team_location(team_id: str, payload: UpdateLocationRequest):
 
 
 @router.get("/{team_id}/nearby-incidents")
-async def get_nearby_incidents(team_id: str, radius_km: float = 50.0):
+async def get_nearby_incidents(team_id: str, radius_km: float = 50.0, user: dict = Depends(get_current_user)):
     """Get incidents near a team's location, sorted by distance"""
     try:
         # Get team location

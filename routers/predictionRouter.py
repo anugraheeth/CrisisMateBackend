@@ -6,10 +6,11 @@ from pathlib import Path
 import httpx
 import joblib
 import numpy as np
+import pandas as pd
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-# Model — loaded once at import time
+# Model loaded once at import time
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -33,7 +34,7 @@ router = APIRouter(prefix="/prediction", tags=["Prediction"])
 
 
 
-# Static lookup tables — keyed by (int(lat), int(lon))
+# Static lookup tables keyed by (int(lat), int(lon))
 
 _FLOOD_SEASON_MONTHS = {6, 7, 8, 9, 10}
 
@@ -162,7 +163,7 @@ def _is_flood_season(month: int) -> int:
 
 
 
-# External API helpers — all free, no API key required
+# External API helpers 
 
 
 _OPEN_METEO_FORECAST  = "https://api.open-meteo.com/v1/forecast"
@@ -450,7 +451,7 @@ async def predict(req: LocationRequest):
     season           = _is_flood_season(now.month)
     days_since_flood = 180 if season else 365
 
-    feature_vector = np.array([[
+    feature_df = pd.DataFrame([[
         weather["rainfall_24h_mm"],
         weather["rainfall_7d_mm"],
         weather["rainfall_30d_mm"],
@@ -465,9 +466,9 @@ async def predict(req: LocationRequest):
         days_since_flood,
         season,
         weather["water_level_percentile"],
-    ]])
+    ]], columns=_model.feature_names_in_)
 
-    proba     = _model.predict_proba(feature_vector)[0]
+    proba     = _model.predict_proba(feature_df)[0]
     classes   = list(_model.classes_)
     flood_idx = classes.index(1) if 1 in classes else 1
     flood_pct = round(float(proba[flood_idx]) * 100, 2)

@@ -22,15 +22,13 @@ BASE_IMAGE_LOG_DIR.mkdir(parents=True, exist_ok=True)
 router = APIRouter(prefix="/api/v1", tags=["Disaster Detection"])
 
 # POST /api/v1/detect
-# Main detection endpoint.
-# Receives image + params, runs the full pipeline.
 
 @router.post("/detect", response_model=DetectionResponse)
 async def detect_disaster(
     image: UploadFile = File(...),
     params: str = Form(...)
 ):
-    # Validate image and parse params — file is fully read here
+    # Validate image and parse params 
     try:
         pil_image, content = await validate_and_open_image(image)
         request = parse_request_params(params)
@@ -67,54 +65,72 @@ async def detect_disaster(
     user_id = request.user_id
 
     # Upload image to Cloudinary (private)
-    # try:
-    #     upload_result = cloudinary.uploader.upload(
-    #         str(saved_image_path),
-    #         folder="incidents_private",
-    #         public_id=incident_id,
-    #         resource_type="image",
-    #         access_mode="authenticated"
-    #     )
+    try:
+        upload_result = cloudinary.uploader.upload(
+            str(saved_image_path),
+            folder="incidents_private",
+            public_id=incident_id,
+            resource_type="image"
+        )
+        image_public_id = upload_result["public_id"]
+    except Exception as e:
+        print(f"Cloudinary upload failed: {str(e)}")
+        # Fallback to local path if upload fails for some reason
+        image_public_id = f"local_{timestamp}"
 
-    #     image_public_id = upload_result["public_id"]
+    incident_data = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "incident_type": incident_type,
+        "user_id": user_id,
+        "confidence_score": confidence_score,
+        "image_public_id": image_public_id,
+        "created_at": created_at,
+    }
 
-    # except Exception as e:
-    #     raise HTTPException(status_code=500, detail=f"Image upload failed: {str(e)}")
+    if confidence_score < 0.90:
+        # LOW CONFIDENCE -> Needs Manual Review
+        print(f"Low confidence ({confidence_score:.2f}). Routing to verification.")
+        incident_data["status"] = "not confirmed"
+        incident_data["review_required"] = True
+        
+        db.collection("verification").document(incident_id).set(incident_data)
+        
+        message = "Incident report received. Pending manual verification due to low confidence."
+    else:
+        # HIGH CONFIDENCE -> Live Incident
+        print(f"High confidence ({confidence_score:.2f}). Routing to live.")
+        incident_data["status"] = "ACTIVE"
+        
+        # Store private document
+        db.collection("incidents_private").document(incident_id).set(incident_data)
 
-    # # Store private document
-    # db.collection("incidents_private").document(incident_id).set({
-    #     "latitude": latitude,
-    #     "longitude": longitude,
-    #     "incident_type": incident_type,
-    #     "user_id": user_id,
-    #     "confidence_score": confidence_score,
-    #     "image_public_id": image_public_id,
-    #     "created_at": created_at,
-    #     "status": "ACTIVE"
-    # })
+        # Store live document 
+        live_data = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "incident_type": incident_type,
+            "status": "ACTIVE",
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "confidence_score": confidence_score,
+        }
+        db.collection("incidents_live").document(incident_id).set(live_data)
 
-    # # Store live document (TTL enabled)
-    # db.collection("incidents_live").document(incident_id).set({
-    #     "latitude": latitude,
-    #     "longitude": longitude,
-    #     "incident_type": incident_type,
-    #     "status": "ACTIVE",
-    #     "created_at": created_at,
-    #     "expires_at": expires_at,
-    #     "confidence_score": confidence_score,
-    # })
-
-    # db.collection("notifications").document(incident_id).set({
-    #     "latitude": latitude,
-    #     "longitude": longitude,
-    #     "incident_type": incident_type,
-    #     "created_at": created_at,
-    #     "confidence_score": confidence_score,
-    #     "user_id": user_id,
-    # })
+        # Store notification
+        db.collection("notifications").document(incident_id).set({
+            "latitude": latitude,
+            "longitude": longitude,
+            "incident_type": incident_type,
+            "created_at": created_at,
+            "confidence_score": confidence_score,
+            "user_id": user_id,
+        })
+        
+        message = "Disaster detected successfully. Incident is LIVE."
 
     return DetectionResponse(
         success=True,
-        message="Disaster detected successfully.",
+        message=message,
         prediction=prediction,
     )
